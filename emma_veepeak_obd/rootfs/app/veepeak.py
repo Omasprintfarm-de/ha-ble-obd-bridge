@@ -29,6 +29,9 @@ BLE_PROFILES={
 }
 PREFIX=OPT.get('mqtt_prefix','emma/obd').rstrip('/')
 POLL=max(2,int(OPT.get('poll_seconds',5)))
+# Experimental manufacturer-specific DID, reported on a 9-speed Ducato.
+TFT_EXPERIMENTAL=OPT.get('experimental_transmission_temperature',False) is True
+TFT_TOPIC='transmission_fluid_temperature'
 
 if not OPT.get('mqtt_username'):
     import os, urllib.request
@@ -71,7 +74,7 @@ def persist():
 def replay():
     for topic,entry in list(LAST.items()):
         mq.publish(f'{PREFIX}/{topic}',entry['value'],retain=True)
-        mq.publish(f'{PREFIX}/{topic}/attributes',json.dumps({'last_valid_measurement':entry.get('measured_at'),'value_policy':'last_valid','validation':('unverified' if topic.startswith('pid_') else 'standard_pid')},ensure_ascii=False),retain=True)
+        mq.publish(f'{PREFIX}/{topic}/attributes',json.dumps({'last_valid_measurement':entry.get('measured_at'),'value_policy':'last_valid','validation':('unverified' if (topic.startswith('pid_') or topic==TFT_TOPIC) else 'standard_pid')},ensure_ascii=False),retain=True)
 
 def pub(topic,value,retain=False):
     if topic=='status':
@@ -83,7 +86,7 @@ def pub(topic,value,retain=False):
     LAST[topic]={'value':value,'measured_at':stamp}
     persist()
     mq.publish(f'{PREFIX}/{topic}',value,retain=True)
-    mq.publish(f'{PREFIX}/{topic}/attributes',json.dumps({'last_valid_measurement':stamp,'value_policy':'last_valid','validation':('unverified' if topic.startswith('pid_') else 'standard_pid')}),retain=True)
+    mq.publish(f'{PREFIX}/{topic}/attributes',json.dumps({'last_valid_measurement':stamp,'value_policy':'last_valid','validation':('unverified' if (topic.startswith('pid_') or topic==TFT_TOPIC) else 'standard_pid')}),retain=True)
 
 def discovery(obj, name, unit=None, devclass=None, stateclass=None):
     uid=f'emma_veepeak_{obj}'
@@ -150,7 +153,9 @@ class Elm:
         self.buf += data.decode(errors='replace')
         if '>' in self.buf: self.event.set()
     async def cmd(self,s,timeout=20):
-        if s not in EXTRA_ALLOWED and s not in {'ATI','ATE0','ATL0','ATS1','ATH0','ATH1','ATDPN','090A','ATSP0','0100','010C','010D','0105','0142'}: raise ValueError('Command outside read-only allowlist')
+        if s not in EXTRA_ALLOWED and s not in {'ATI','ATD','ATSH7DF','ATSH7E1','ATSH7E0','221C44','ATE0','ATL0','ATS1','ATH0','ATH1','ATDPN','090A','ATSP0','0100','010C','010D','0105','0142'}: raise ValueError('Command outside read-only allowlist')
+        if s in {'ATD','ATSH7DF','ATSH7E1','ATSH7E0','221C44'} and not TFT_EXPERIMENTAL:
+            raise ValueError('Experimental transmission query is disabled')
         self.buf=''; self.event.clear()
         await self.c.write_gatt_char(self.tx,(s+'\r').encode(),response=self.write_response)
         try: await asyncio.wait_for(self.event.wait(),timeout)
@@ -332,7 +337,11 @@ async def capture_ecu_sources(e):
     # Once per BLE connection; bounded standard emissions inventory, no UDS scanning.
     record('vehicle_connection',note='Fresh valid OBD response; ignition state not independently known')
     await e.cmd('ATH1',timeout=5)
-    await e.cmd('ATDPN',timeout=5)
+    protocol=await e.cmd('ATDPN',timeout=5)
+    e.tft_enabled=TFT_EXPERIMENTAL and protocol.strip().upper() in {'6','A6','8','A8'}
+    e.tft_next=0
+    if TFT_EXPERIMENTAL and not e.tft_enabled:
+        record('transmission_probe_skipped',protocol=protocol,reason='Requires 11-bit CAN; no automatic protocol switching')
     supported=set()
     for base in range(0,225,32):
         response=await e.cmd(f'01{base:02X}',timeout=5)
@@ -362,6 +371,37 @@ async def flight_tick(e):
     e.flight_next=time.monotonic()+15
 
 
+def transmission_temperature(response, header):
+    reply_id = f'{int(header, 16) + 8:03X}'
+    for line in response.upper().splitlines():
+        fields = line.split()
+        if len(fields) >= 6 and fields[0] == reply_id and fields[2:5] == ['62', '1C', '44']:
+            if (re.fullmatch(r'0[4-7]', fields[1]) and len(fields)>=2+int(fields[1],16)
+                    and all(re.fullmatch(r'[0-9A-F]{2}', b) for b in fields[2:2+int(fields[1],16)])):
+                return int.from_bytes(bytes.fromhex(fields[5]), 'big', signed=True)
+    return None
+
+
+async def poll_transmission_temperature(e):
+    await e.cmd('ATH1', timeout=5)
+    for header in ('7E1', '7E0'):
+        if (await e.cmd(f'ATSH{header}', timeout=5)).strip().upper() != 'OK':
+            break
+        response = await e.cmd('221C44', timeout=5)
+        value = transmission_temperature(response, header)
+        if value is not None:
+            discovery(TFT_TOPIC,'Transmission fluid temperature (unverified)','°C','temperature','measurement')
+            pub(TFT_TOPIC, value)
+            break
+        if 'NO DATA' not in (line.strip() for line in response.upper().splitlines()):
+            break
+    # After an incomplete ELM response, reconnect and reset instead of sending more commands.
+    if (await e.cmd('ATSH7DF', timeout=5)).strip().upper() != 'OK':
+        raise RuntimeError('ELM could not restore the functional CAN header')
+    await e.cmd('ATH0', timeout=5)
+    e.tft_next = time.monotonic() + 30
+
+
 async def main():
     LOG.info("FLIGHT_RECORDER_READY revision=%s path=/share/OBD_Captures/obd_flight.jsonl",RECORDER_REVISION)
     record("reader_start",retained_values_are_historical=True)
@@ -371,6 +411,8 @@ async def main():
             if obj in LAST: discovery(obj,name,unit,dc,'measurement')
     for obj in LAST:
         if obj.startswith('pid_'): discovery(obj,'PID '+obj.split('_')[1].upper()+' unverified raw data')
+    if TFT_TOPIC in LAST:
+        discovery(TFT_TOPIC,'Transmission fluid temperature (unverified)','°C','temperature','measurement')
     replay()
     for pid,obj,name,unit,devclass,length,decode in EXTRA_SPECS:
         discovery(obj,name,unit,devclass,'measurement')
@@ -385,6 +427,7 @@ async def main():
                 LOG.info('BLE profile: %s',e.profile)
                 await c.start_notify(e.rx_char,e.rx)
                 ati=await e.cmd('ATI'); pub('adapter',ati.replace('\n',' ') or 'unknown',True)
+                if TFT_EXPERIMENTAL: await e.cmd('ATD')
                 await e.cmd('ATE0'); await e.cmd('ATL0'); await e.cmd('ATS1'); await e.cmd('ATH0'); await e.cmd('ATSP0')
                 supported=await e.cmd('0100',timeout=20); LOG.info('Supported PIDs: %r',supported)
                 if mode01(supported,0x00) is None: raise RuntimeError('Vehicle ECU unavailable: '+supported)
@@ -420,6 +463,8 @@ async def main():
                             mq.publish(f'{PREFIX}/{obj}/response',json.dumps({'pid':f'{pid:02X}','response':raw,'measured_at':datetime.now(timezone.utc).isoformat()}),retain=True)
                         raw_index=(raw_index+1)%len(raw_pids)
                         next_raw=time.monotonic()+(POLL if raw_index else 300)
+                    if e.tft_enabled and time.monotonic()>=e.tft_next:
+                        await poll_transmission_temperature(e)
                     await flight_tick(e)
                     await asyncio.sleep(POLL)
         except Exception as ex:

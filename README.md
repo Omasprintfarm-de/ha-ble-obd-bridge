@@ -26,6 +26,12 @@ The engine view shows additional values from the same setup, including intake ai
 | Flight recorder | Rotating local JSONL files keep timestamps, raw ELM responses and communication errors. |
 | Read-only vehicle access | The app uses ELM setup commands and an allowlist of OBD read requests. |
 
+## Vehicle coverage: not limited to Ducato Gen 9
+
+The standard Mode 01 reader is intended for compatible OBD-II vehicles, not just Fiat Ducato Gen 9. Available sensors depend on the vehicle and its ECUs. This is not a claim that every vehicle, ELM clone, or BLE adapter has been tested. The physical BLE/ELM verification so far is with a Veepeak OBDCheck BLE; see the profile table below. The current Home Assistant image targets ARM64.
+
+Manufacturer-specific DIDs are separate from standard OBD support. Support for one gearbox does not establish support for another.
+
 ## Hardware and compatibility
 
 - Home Assistant OS on **ARM64** with a local Bluetooth adapter.
@@ -57,6 +63,7 @@ The public beta passed its [ARM64 image build and ELM simulation tests](https://
 | `mqtt_host`, `mqtt_port` | `core-mosquitto`, `1883` | Broker address and port when supplying your own MQTT credentials. |
 | `mqtt_username`, `mqtt_password` | Empty | Explicit broker credentials. An empty username selects Supervisor MQTT discovery. |
 | `mqtt_prefix` | `emma/obd` | Prefix for published MQTT data and status topics. |
+| `experimental_transmission_temperature` | `false` | Opt in to the unverified `221C44` gearbox-temperature candidate; see below. |
 | `poll_seconds` | `5` | Pause between core polling cycles. Accepted range is 2–60 seconds. |
 
 ## Troubleshooting
@@ -70,6 +77,22 @@ The public beta passed its [ARM64 image build and ELM simulation tests](https://
 | OBD responses appear in the log, but there are no entities | Check the MQTT broker connection and Home Assistant MQTT Discovery. |
 
 The flight recorder writes to `/share/OBD_Captures/obd_flight.jsonl`. It rotates at 8 MiB and keeps seven older files. Check recordings for vehicle identifiers and private telemetry before posting them to a public issue.
+
+## Experimental gearbox temperature (0.1.5)
+
+Enable `experimental_transmission_temperature: true` only to test this candidate. Its source is a report from a **9-speed Ducato**; the supplied information has not been independently validated by this project. Compatibility with EMMA's **8-speed MY2025 Ducato**, and the single signed-byte Celsius interpretation, remain unverified. A positive UDS reply alone does not prove that the value is gearbox temperature.
+
+After a valid standard vehicle reply, the reader checks `ATDPN`. It only probes on 11-bit CAN protocols 6/A6 and 8/A8. It sends `22 1C 44` to `7E1`, trying `7E0` only after `NO DATA`, and accepts matching replies from `7E9`/`7E8` starting with `62 1C 44`. The minimum interval is 30 seconds after each completed probe. Other DIDs, diagnostic-session changes, security unlocks, fault clearing and actuator controls are not enabled.
+
+A matching result creates **Transmission fluid temperature (unverified)** with `validation: unverified` and `last_valid_measurement`. Raw exchanges are recorded in the existing flight recorder. Missing or negative replies do not create a numeric reading; a previous valid value remains historical. Completed probes restore `ATSH7DF` and `ATH0`. A timeout aborts the connection without sending more commands; opted-in reconnects restore ELM defaults with `ATD` before normal setup.
+
+### 11-bit versus 29-bit CAN
+
+These numbers describe **identifier length**, not payload size or bus speed. For example, `7E9` is an 11-bit identifier while `18DAF110` is a 29-bit identifier. Both forms can carry diagnostic traffic, but their addresses cannot be interchanged just by changing their text length.
+
+EMMA's earlier captures used **29-bit CAN**. This implementation deliberately skips the gearbox probe on that connection and does not switch the vehicle protocol or guess a 29-bit equivalent. An ECU might support more than one diagnostic addressing scheme; this has not been established for EMMA. No SGW bypass requirement is established by this candidate.
+
+For validation, compare cold and warm recordings with an independent diagnostic tool and record the actual gearbox model. Do not treat this experimental sensor as a confirmed temperature input for alerts or control.
 
 ## Development and support
 

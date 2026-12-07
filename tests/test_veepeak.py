@@ -1,4 +1,5 @@
 import json
+import logging.handlers
 import runpy
 import sys
 import tempfile
@@ -119,3 +120,64 @@ class SimulatedElmTests(unittest.IsolatedAsyncioTestCase):
         service.uuid = self.app["BLE_PROFILES"]["fff0"][0]
         with self.assertRaises(RuntimeError):
             select([service], "auto")
+
+    def test_transmission_decoder_checks_address_did_and_frame(self):
+        decode = self.app['transmission_temperature']
+        self.assertEqual(decode('7E9 04 62 1C 44 00', '7E1'), 0)
+        self.assertEqual(decode('7E9 04 62 1C 44 F6', '7E1'), -10)
+        self.assertEqual(decode('7E8 04 62 1C 44 50', '7E0'), 80)
+        for reply in ('7E8 04 62 1C 44 50', '7E9 04 62 1C 45 50',
+                      '7E9 03 62 1C 44', '7E9 10 62 1C 44 50', 'NO DATA'):
+            self.assertIsNone(decode(reply, '7E1'))
+
+    async def test_transmission_disabled_by_default(self):
+        elm, client = self.elm(None)
+        for command in ('221C44', 'ATSH7E1', 'ATSH7E0', 'ATSH7DF', 'ATD'):
+            with self.assertRaises(ValueError):
+                await elm.cmd(command)
+        client.write_gatt_char.assert_not_called()
+
+    async def test_transmission_probe_restores_headers_and_retains_unverified_value(self):
+        calls = []
+        async def cmd(command, timeout=5):
+            calls.append(command)
+            if command == '221C44': return '7E9 04 62 1C 44 50'
+            return 'OK'
+        e = SimpleNamespace(cmd=cmd)
+        await self.app['poll_transmission_temperature'](e)
+        self.assertEqual(calls, ['ATH1','ATSH7E1','221C44','ATSH7DF','ATH0'])
+        self.assertEqual(self.app['LAST'][self.app['TFT_TOPIC']]['value'], 80)
+        attributes = [json.loads(c.args[1]) for c in self.mqtt_client.publish.call_args_list
+                      if c.args[0].endswith('/transmission_fluid_temperature/attributes')]
+        self.assertEqual(attributes[-1]['validation'], 'unverified')
+
+    async def test_transmission_no_data_fallback_and_no_fabricated_reading(self):
+        calls = []
+        async def cmd(command, timeout=5):
+            calls.append(command)
+            return 'NO DATA' if command == '221C44' else 'OK'
+        await self.app['poll_transmission_temperature'](SimpleNamespace(cmd=cmd))
+        self.assertEqual(calls, ['ATH1','ATSH7E1','221C44','ATSH7E0','221C44','ATSH7DF','ATH0'])
+        self.assertNotIn(self.app['TFT_TOPIC'], self.app['LAST'])
+
+    async def test_transmission_timeout_sends_no_further_commands(self):
+        calls = []
+        async def cmd(command, timeout=5):
+            calls.append(command)
+            if command == '221C44': raise TimeoutError('incomplete response')
+            return 'OK'
+        with self.assertRaises(TimeoutError):
+            await self.app['poll_transmission_temperature'](SimpleNamespace(cmd=cmd))
+        self.assertEqual(calls, ['ATH1','ATSH7E1','221C44'])
+
+    async def test_transmission_29bit_protocol_is_skipped(self):
+        self.app['TFT_EXPERIMENTAL'] = True
+        calls = []
+        async def cmd(command, timeout=5):
+            calls.append(command)
+            if command == 'ATDPN': return 'A7'
+            return 'OK'
+        e = SimpleNamespace(cmd=cmd)
+        await self.app['capture_ecu_sources'](e)
+        self.assertFalse(e.tft_enabled)
+        self.assertNotIn('221C44', calls)

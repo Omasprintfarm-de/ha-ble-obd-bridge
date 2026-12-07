@@ -1,5 +1,5 @@
 name: "EMMA Veepeak OBD"
-version: "0.1.3"
+version: "0.1.5"
 slug: "emma_veepeak_obd"
 description: "Read-only BLE OBD reader for EMMA Veepeak OBDCheck BLE, publishes via MQTT"
 arch:
@@ -19,6 +19,7 @@ options:
   mqtt_password: ""
   mqtt_prefix: "emma/obd"
   poll_seconds: 5
+  experimental_transmission_temperature: false
 schema:
   ble_address: str
   ble_profile: list(auto|fff0|ffe0|nordic_uart)
@@ -28,6 +29,7 @@ schema:
   mqtt_password: password?
   mqtt_prefix: str
   poll_seconds: int(2,60)
+  experimental_transmission_temperature: bool?
 
 services:
   - mqtt:need
