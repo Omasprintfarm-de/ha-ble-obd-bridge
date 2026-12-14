@@ -36,7 +36,8 @@ Manufacturer-specific DIDs are separate from standard OBD support. Support for o
 
 - Home Assistant OS on **ARM64** with a local Bluetooth adapter.
 - An MQTT broker and the **MQTT integration** enabled in Home Assistant.
-- An ELM-compatible **Bluetooth LE** OBD adapter. Bluetooth Classic, Wi-Fi and USB adapters require different transports.
+- An ELM-compatible **Bluetooth LE** OBD adapter. Bluetooth Classic, Wi-Fi and USB adapters require different transports. i use the https://link.amazon/B00zFFTY8
+- additional Devices used with direct BLE Integration to HA: https://link.amazon/B00zFFTY8
 
 | BLE profile | Verification |
 | --- | --- |
